@@ -3873,6 +3873,206 @@ async fn walk_path_for_message(
     }
 }
 
+/// Cascade fork-local: recompute a *staged* (not yet committed) directory's
+/// Merkle address from its live children, the way [`rehash_directory`] does
+/// at commit time -- but without `rehash_directory`'s "children are already
+/// committed" precondition. `rehash_directory` treats a file child still
+/// carrying `NodeFlags::Staged` (or `Dirty`) as evidence `commit()` hasn't
+/// finished with it yet and errors out ("Staged/Dirty node remain after
+/// nodes were committed"); here that is the *expected* state, since this
+/// runs on a tree nothing has committed yet (see
+/// docs/proposed/direct-to-store-writes.md §4/§7 in the cascade `server`
+/// repo -- eager, per-write directory-address bubble-up).
+///
+/// Also, unlike `rehash_directory`, this does not clear the directory
+/// node's own `NodeFlags::StagedBits`: that flag is how a later real
+/// `commit()` (and staged-children tree-walking generally) knows there is
+/// still something staged underneath this directory to process. Clearing
+/// it here would hide the still-staged leaf from `commit()` before
+/// `commit()` has actually run. A subsequent `commit()` calls the real
+/// `rehash_directory` and recomputes the identical hash from the
+/// by-then-committed children -- redundant but not incorrect; skipping
+/// that redundant recompute is a later optimization, not this function's
+/// job.
+///
+/// The hash itself must stay bit-identical to `rehash_directory`'s (keyed
+/// with [`DIRECTORY_HASH_KEY`], each child's [`NodeHashData`] followed by its
+/// name's length and bytes, in name-hash order); `direct_to_store_bubble_up`
+/// tests that against a real stage and commit.
+pub async fn rehash_staged_directory(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+) -> Result<(), CommitError> {
+    let block_index = NodeBlock::index(node_id);
+    let node_index = Node::index(node_id);
+    let block = state
+        .block(repository.clone(), block_index)
+        .await
+        .forward::<CommitError>("Failed deserializing state block")?;
+    let node = block.node(node_index);
+
+    if node_id != ROOT_NODE && !node.is_staged() {
+        return Ok(());
+    }
+
+    lore_trace!(
+        "Rehash staged directory node {} address {}",
+        node_id,
+        node.address
+    );
+    debug_assert!(node.is_directory());
+
+    let mut child_data: Vec<ChildHashData> = vec![];
+    let mut names: Vec<u8> = vec![];
+
+    let mut total_size = 0;
+    let mut children =
+        StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node_id)
+            .await
+            .forward::<CommitError>("Failed deserializing state block")?;
+
+    let mut tasks = JoinSet::new();
+    let mut walk_failure = None;
+
+    loop {
+        let (child_node_id, child_node) = match children
+            .next_with_name_bytes(&mut names)
+            .await
+            .forward::<CommitError>(
+            "Failed deserializing state block",
+        ) {
+            Ok(Some(child)) => child,
+            Ok(None) => break,
+            Err(err) => {
+                walk_failure = Some(err);
+                break;
+            }
+        };
+        let Ok(name_end) = u32::try_from(names.len()) else {
+            walk_failure = Some(CommitError::internal(
+                "Names of a directory's children exceed 4 GiB",
+            ));
+            break;
+        };
+
+        if child_node.is_staged_delete() {
+            let node_path = path_for_message(&repository, &state, child_node_id).await;
+            lore_warn!(
+                "Encountered deleted node {child_node_id} when rehashing staged directory node {node_id}: {node_path}"
+            );
+            walk_failure = Some(CommitError::internal(
+                "Deleted node encountered while rehashing a staged directory",
+            ));
+            break;
+        }
+
+        let child = ChildHashData {
+            data: NodeHashData::from_node(&child_node),
+            name: name_end - child_node.name_length..name_end,
+        };
+
+        if child_node.is_directory() && child_node.is_staged() {
+            lore_trace!("Spawning staged rehash of directory node {}", child_node_id);
+            let index = child_data.len() as u32;
+            child_data.push(child);
+            lore_spawn!(
+                tasks,
+                crate::subtask!(rehash_staged_directory_recurse(
+                    repository.clone(),
+                    state.clone(),
+                    child_node_id,
+                    index
+                ))
+            );
+        } else {
+            lore_trace!(
+                "Child node {} mode 0o{:o} size {} flags 0x{:x} address {}",
+                child_node_id,
+                child_node.mode,
+                child_node.size,
+                child_node.flags,
+                child_node.address
+            );
+
+            total_size += child_node.size;
+            child_data.push(child);
+        }
+    }
+
+    let mut task_failure = Ok(());
+    while let Some(task) = tasks.join_next().await {
+        match task {
+            Ok(Ok((index, result))) => {
+                total_size += result.size;
+                child_data[index as usize].data = result;
+            }
+            Ok(Err(err)) => {
+                if walk_failure.is_none() {
+                    walk_failure = Some(err);
+                }
+            }
+            Err(join_error) => task_failure = Err(join_error),
+        }
+    }
+    if let Some(err) = walk_failure {
+        return Err(err);
+    }
+    task_failure.internal("Recursion task failed")?;
+
+    child_data.sort_unstable_by_key(|child| child.data.name_hash);
+
+    let mut hasher = blake3::Hasher::new_keyed(&DIRECTORY_HASH_KEY);
+    for child in child_data.iter() {
+        // Assumes little endian
+        hasher.update(child.data.as_bytes());
+        hasher.update(&(child.name.end - child.name.start).to_le_bytes());
+        hasher.update(&names[child.name.start as usize..child.name.end as usize]);
+    }
+    let blake3_hash = hasher.finalize();
+
+    state.node_change_owned(&block, node_id, |held| {
+        let prev_hash = held.address.hash;
+        held.set_hash_and_size(Hash::from(*blake3_hash.as_bytes()), total_size);
+        // Deliberately not clearing StagedBits here -- see doc comment above.
+
+        lore_trace!(
+            "Staged directory {} rehashed, mode 0o{:o} size {} flags 0x{:x} hash {} (previous {})",
+            node_id,
+            held.mode,
+            held.size,
+            held.flags,
+            held.address.hash,
+            prev_hash
+        );
+        true
+    });
+
+    Ok(())
+}
+
+/// [`rehash_directory_recurse`] for [`rehash_staged_directory`].
+fn rehash_staged_directory_recurse(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    node_id: NodeID,
+    index: u32,
+) -> Pin<Box<dyn Future<Output = ChildRehash> + Send>> {
+    Box::pin(async move {
+        rehash_staged_directory(repository.clone(), state.clone(), node_id).await?;
+
+        let block_index = NodeBlock::index(node_id);
+        let node_index = Node::index(node_id);
+        let block = state
+            .block(repository.clone(), block_index)
+            .await
+            .forward::<CommitError>("Failed deserializing state block")?;
+        let node = block.node(node_index);
+
+        Ok((index, NodeHashData::from_node(&node)))
+    })
+}
+
 fn delta_add(delta: Arc<parking_lot::RwLock<BytesMut>>, node_id: NodeID, flags: u16) {
     delta_push(&mut delta.write(), node_id, flags);
 }
