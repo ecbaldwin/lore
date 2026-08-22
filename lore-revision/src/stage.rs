@@ -5407,7 +5407,9 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
         // because every existing caller only ever trust-staged a file
         // sitting directly at the repository root, where no ancestor
         // directory is freshly created in the same stage() call.
-        if node.is_file() && let Some((address, size)) = options.trusted_content {
+        if node.is_file()
+            && let Some((address, size)) = options.trusted_content
+        {
             node.address = address;
             node.size = size;
             node.set_trusted_content(true);
