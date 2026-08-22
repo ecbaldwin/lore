@@ -66,10 +66,7 @@ mod tests {
         (repository, write_token)
     }
 
-    async fn write_leaf(
-        repository: &Arc<RepositoryContext>,
-        bytes: &[u8],
-    ) -> LeafContent {
+    async fn write_leaf(repository: &Arc<RepositoryContext>, bytes: &[u8]) -> LeafContent {
         let context = Context::from(uuid::Uuid::now_v7());
         let address = immutable::write(
             repository.clone(),
@@ -163,7 +160,10 @@ mod tests {
                 )
                 .await
                 .expect("Failed to re-stage a/b/c.txt from facts");
-                assert_eq!(leaf2, leaf, "overwriting the same path reuses the same node");
+                assert_eq!(
+                    leaf2, leaf,
+                    "overwriting the same path reuses the same node"
+                );
 
                 commit::rehash_staged_directory(repository.clone(), tree_state.clone(), ROOT_NODE)
                     .await
