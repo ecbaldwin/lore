@@ -211,12 +211,14 @@ async fn matches_deleted_and_duplicate_hash_semantics_without_eviction() {
             .await
             .unwrap();
         assert!(is_dir_indexed(&state, dir));
+        // Cascade fork-local: a child staged for deletion holds no name, so the plain find
+        // answers the live one behind it too, as the chain walk's `NameSearch::found` does.
         assert_eq!(
             state
                 .find_subnode(repository.clone(), dir, target_hash)
                 .await
                 .unwrap(),
-            newer
+            older
         );
         assert_eq!(
             state

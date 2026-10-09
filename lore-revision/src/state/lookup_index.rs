@@ -742,17 +742,30 @@ impl LookupIndex {
             }
             HashBucket::Many(ids) => {
                 if !LIVE {
-                    let Some(&id) = ids.first() else {
-                        return FastProbe::NeedsSlow;
-                    };
-                    let Some(block) = state.resident_block(NodeBlock::index(id)) else {
-                        return FastProbe::NeedsSlow;
-                    };
-                    let node = block.node(Node::index(id));
-                    if node.is_discarded() || !matches_bucket(&node, parent, name_hash) {
-                        return FastProbe::NeedsSlow;
+                    // Cascade fork-local: a child staged for deletion holds no name, so a live
+                    // child by the same name wins wherever it sits in the bucket, as in
+                    // `NameSearch::found`; the first staged-delete one answers only where no other
+                    // child holds the name.
+                    let mut staged_delete = None;
+                    for &id in &ids {
+                        let Some(block) = state.resident_block(NodeBlock::index(id)) else {
+                            return FastProbe::NeedsSlow;
+                        };
+                        let node = block.node(Node::index(id));
+                        if node.is_discarded() || !matches_bucket(&node, parent, name_hash) {
+                            return FastProbe::NeedsSlow;
+                        }
+                        if !node.is_staged_delete() {
+                            return FastProbe::Resolved(Some((id, false)));
+                        }
+                        staged_delete.get_or_insert(id);
                     }
-                    return FastProbe::Resolved(Some((id, false)));
+                    return match staged_delete {
+                        Some(id) if Self::entry_still_at_seq(state, &entry, parent, log_seq) => {
+                            FastProbe::Resolved(Some((id, true)))
+                        }
+                        _ => FastProbe::NeedsSlow,
+                    };
                 }
                 let mut deleted: Option<(NodeID, bool)> = None;
                 for &id in &ids {
@@ -1071,16 +1084,25 @@ impl State {
         candidates: &SmallVec<[NodeID; 2]>,
     ) -> Result<CandidateResolution, StateError> {
         if !LIVE {
+            // Cascade fork-local: a live child wins over a staged-delete one wherever it sits, as
+            // in `NameSearch::found`.
+            let mut staged_delete = None;
             for &child in candidates {
                 let node = self.node(repository.clone(), child).await?;
                 if !matches_bucket(&node, parent_node, name_hash) {
                     return Ok(CandidateResolution::Stale);
                 }
-                if !node.is_discarded() {
+                if node.is_discarded() {
+                    continue;
+                }
+                if !node.is_staged_delete() {
                     return Ok(CandidateResolution::Resolved(Some((child, false))));
                 }
+                staged_delete.get_or_insert(child);
             }
-            return Ok(CandidateResolution::Resolved(None));
+            return Ok(CandidateResolution::Resolved(
+                staged_delete.map(|child| (child, true)),
+            ));
         }
         let mut deleted = None;
         for &child in candidates {
