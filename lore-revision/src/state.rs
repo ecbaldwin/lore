@@ -824,6 +824,9 @@ struct NameSearch {
     restart: bool,
     name_hash: u64,
     steps: step_counting::Steps,
+    /// Cascade fork-local: the first child staged for deletion that holds the name, passed over
+    /// in case a live one holds it too; see [`Self::found`].
+    staged_delete: Option<NodeID>,
 }
 
 impl NameSearch {
@@ -842,6 +845,7 @@ impl NameSearch {
             restart: false,
             name_hash,
             steps: step_counting::Steps::new(),
+            staged_delete: None,
         }
     }
 
@@ -872,6 +876,8 @@ impl NameSearch {
                     crate::state::node::hooks::log::Arm::FindRestart,
                 );
                 self.next = self.walk.head_again();
+                // Walked again from the head, which meets the deletion again if it stands.
+                self.staged_delete = None;
             }
             if let Some(node_id) = self.next {
                 self.steps.step();
@@ -891,14 +897,32 @@ impl NameSearch {
     }
 
     /// Steps over `node`, read for the node [`Self::next`] answered: whether it holds the name.
+    ///
+    /// Cascade fork-local: a child staged for deletion holds no name, so a live child by the
+    /// same name wins wherever it sits in the chain. Usually it sits first, since a node taking a
+    /// name is prepended, but a rename within the directory keeps the node's place, behind a
+    /// sibling it replaced. The staged-delete child is passed over and kept, the answer
+    /// ([`Self::staged_delete`]) where it is the only one, for callers that undelete it.
     #[inline]
     fn found(&mut self, node_id: NodeID, node: &Node) -> Result<bool, StateError> {
         match self.walk.step(node_id, node)? {
             ChainStep::Restart => self.restart = true,
-            ChainStep::Visit if node.name_hash == self.name_hash => return Ok(true),
+            ChainStep::Visit if node.name_hash == self.name_hash => {
+                if !node.is_staged_delete() {
+                    return Ok(true);
+                }
+                self.staged_delete.get_or_insert(node_id);
+                self.next = node.sibling();
+            }
             ChainStep::Skip | ChainStep::Visit => self.next = node.sibling(),
         }
         Ok(false)
+    }
+
+    /// Cascade fork-local: what a search that found no live child of the name answers, the
+    /// child staged for deletion that holds it, or [`NodeNotFound`].
+    fn staged_delete(&self) -> Result<NodeID, StateError> {
+        self.staged_delete.ok_or_else(|| NodeNotFound.into())
     }
 }
 
@@ -5997,10 +6021,13 @@ impl State {
                 let mut steps = 0u32;
                 let found = loop {
                     let Some(node_id) = search.next(self)? else {
-                        break if deleted == INVALID_NODE {
-                            None
-                        } else {
+                        // Cascade fork-local: `search.found` passes over a child staged for
+                        // deletion, keeping the first, so it answers only where no other child
+                        // holds the name.
+                        break if deleted != INVALID_NODE {
                             Some((deleted, staged_delete))
+                        } else {
+                            search.staged_delete.map(|node| (node, true))
                         };
                     };
                     steps = steps.saturating_add(1);
@@ -6096,7 +6123,7 @@ impl State {
         };
         loop {
             let Some(node_id) = search.next(self)? else {
-                return Err(NodeNotFound.into());
+                return search.staged_delete().map(Some);
             };
             #[cfg(feature = "state-hooks")]
             crate::state::node::hooks::window(crate::state::node::hooks::Window::ResidentFind);
