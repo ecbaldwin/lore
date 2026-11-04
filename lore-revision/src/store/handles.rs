@@ -60,6 +60,11 @@ impl<'a> ReadHandle<'a> {
     pub fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
         self.store.stored_typed_key(key, key_type)
     }
+
+    /// See [`MutableStore::entries`].
+    pub async fn entries(&self) -> Result<Vec<(Partition, Hash, Hash)>, StoreError> {
+        self.store.clone().entries().await
+    }
 }
 
 /// Write-capable handle to a [`MutableStore`], scoped to the borrow of a
