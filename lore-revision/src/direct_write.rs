@@ -69,6 +69,7 @@ use crate::stage::StageStats;
 use crate::state::Mark;
 use crate::state::State;
 use crate::state::StateError;
+use crate::state::StateNodeChildrenIterator;
 use crate::util::path::RelativePath;
 
 /// A leaf file's content facts, already known to the caller because it
@@ -471,5 +472,73 @@ pub async fn stage_move_from_facts(
         .await
         .forward::<StageError>("moving node")?;
 
+    // A moved file is staged, as is every file under a moved folder, and a
+    // staged file's address counts only with the trust marker (`commit.rs`).
+    // Without it, commit read the file from a working tree this instance
+    // doesn't have (`FileNotFound`). The addresses are the ones the nodes
+    // already had, committed or staged by these functions, so they are
+    // already hashed and stored.
+    if from_node.is_file() {
+        if !from_node.has_trusted_content() {
+            mark_trusted(
+                &state,
+                &repository,
+                from_link.node,
+                (to_parent, hash::hash_string(to_name)),
+            )
+            .await
+            .forward::<StageError>("marking the moved file trusted")?;
+        }
+    } else {
+        mark_subtree_trusted(&state, &repository, from_link.node)
+            .await
+            .forward::<StageError>("marking the moved folder's files trusted")?;
+    }
+
     Ok(from_link.node)
+}
+
+/// Sets the trust marker on every live file beneath `node_id`.
+async fn mark_subtree_trusted(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    node_id: NodeID,
+) -> Result<(), StateError> {
+    let mut pending = vec![node_id];
+    while let Some(parent_id) = pending.pop() {
+        let mut children =
+            StateNodeChildrenIterator::new(state.clone(), repository.clone(), parent_id).await?;
+        while let Some((child_id, child)) = children.next().await? {
+            if child.is_staged_delete() || child.is_discarded() {
+                continue;
+            }
+            if child.is_directory() {
+                pending.push(child_id);
+            } else if child.is_file() && !child.has_trusted_content() {
+                mark_trusted(state, repository, child_id, (parent_id, child.name_hash)).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sets the trust marker on a file node whose address is already its content's.
+///
+/// `at` is where the caller found the node, its parent and name hash. A node
+/// a concurrent move or delete took away since is left alone: whoever moved
+/// it marks it where it went.
+async fn mark_trusted(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    node_id: NodeID,
+    at: (NodeID, u64),
+) -> Result<(), StateError> {
+    let block = state
+        .block(repository.clone(), NodeBlock::index(node_id))
+        .await?;
+    state.node_change_in_place(&block, node_id, at, |held| {
+        held.set_trusted_content(true);
+        true
+    });
+    Ok(())
 }
