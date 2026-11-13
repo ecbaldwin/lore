@@ -3602,6 +3602,44 @@ impl NodeHashData {
 struct ChildHashData {
     data: NodeHashData,
     name: Range<u32>,
+    /// Cascade fork-local: the child's file metadata hash, zero where it carries none. Hashed
+    /// after its name when it carries any, so a change to a node's metadata (cascade keeps
+    /// extended attributes there) changes the hash of every directory above it, as a content
+    /// change does. A child without metadata hashes exactly as upstream.
+    metadata: Hash,
+}
+
+impl ChildHashData {
+    /// Cascade fork-local: the child `node_id`, read as `node`, whose name ends at `name_end`
+    /// among the names read for its directory, with its file metadata hash.
+    async fn of(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node_id: NodeID,
+        node: &Node,
+        name_end: u32,
+    ) -> Result<Self, CommitError> {
+        let metadata =
+            crate::metadata::in_state::file_metadata_hash(repository.clone(), state, node_id)
+                .await
+                .forward_any::<CommitError>("Failed reading file metadata")?;
+        Ok(ChildHashData {
+            data: NodeHashData::from_node(node),
+            name: name_end - node.name_length..name_end,
+            metadata,
+        })
+    }
+
+    /// Feeds the child's contribution to `hasher`, its name read from `names`.
+    fn hash_into(&self, hasher: &mut blake3::Hasher, names: &[u8]) {
+        // Assumes little endian
+        hasher.update(self.data.as_bytes());
+        hasher.update(&(self.name.end - self.name.start).to_le_bytes());
+        hasher.update(&names[self.name.start as usize..self.name.end as usize]);
+        if !self.metadata.is_zero() {
+            hasher.update(self.metadata.as_bytes());
+        }
+    }
 }
 
 /// Rehash the directory `node_id`, when it is the root or staged, and every staged directory below
@@ -3690,9 +3728,20 @@ pub async fn rehash_directory(
             break;
         }
 
-        let child = ChildHashData {
-            data: NodeHashData::from_node(&child_node),
-            name: name_end - child_node.name_length..name_end,
+        let child = match ChildHashData::of(
+            &repository,
+            &state,
+            child_node_id,
+            &child_node,
+            name_end,
+        )
+        .await
+        {
+            Ok(child) => child,
+            Err(err) => {
+                walk_failure = Some(err);
+                break;
+            }
         };
 
         if child_node.is_directory() && child_node.is_staged() {
@@ -3776,10 +3825,7 @@ pub async fn rehash_directory(
 
     let mut hasher = blake3::Hasher::new_keyed(&DIRECTORY_HASH_KEY);
     for child in child_data.iter() {
-        // Assumes little endian
-        hasher.update(child.data.as_bytes());
-        hasher.update(&(child.name.end - child.name.start).to_le_bytes());
-        hasher.update(&names[child.name.start as usize..child.name.end as usize]);
+        child.hash_into(&mut hasher, &names);
     }
     let blake3_hash = hasher.finalize();
 
@@ -3973,9 +4019,20 @@ pub async fn rehash_staged_directory(
             continue;
         }
 
-        let child = ChildHashData {
-            data: NodeHashData::from_node(&child_node),
-            name: name_end - child_node.name_length..name_end,
+        let child = match ChildHashData::of(
+            &repository,
+            &state,
+            child_node_id,
+            &child_node,
+            name_end,
+        )
+        .await
+        {
+            Ok(child) => child,
+            Err(err) => {
+                walk_failure = Some(err);
+                break;
+            }
         };
 
         if child_node.is_directory() && child_node.is_staged() {
@@ -4030,10 +4087,7 @@ pub async fn rehash_staged_directory(
 
     let mut hasher = blake3::Hasher::new_keyed(&DIRECTORY_HASH_KEY);
     for child in child_data.iter() {
-        // Assumes little endian
-        hasher.update(child.data.as_bytes());
-        hasher.update(&(child.name.end - child.name.start).to_le_bytes());
-        hasher.update(&names[child.name.start as usize..child.name.end as usize]);
+        child.hash_into(&mut hasher, &names);
     }
     let blake3_hash = hasher.finalize();
 
