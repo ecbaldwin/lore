@@ -1254,6 +1254,7 @@ async fn staging_a_case_change_on_a_mount_reports_read_only() {
                 case_change: StageCaseChange::Keep,
                 node_flags: NodeFlags::NoFlags,
                 file_id: None,
+                trusted_content: None,
                 no_children: false,
                 scan: false,
             },

@@ -409,6 +409,13 @@ pub struct NodeV2 {
     pub address: Address,
 }
 
+/// Cascade fork-local: marks `node._unused` as carrying a caller-trusted
+/// content address (see stage.rs's `StageOptions::trusted_content` and
+/// commit.rs's trust branch in `commit_file`). Upstream lore never reads
+/// or writes `_unused`; this fork is the only writer. (It lived in the
+/// old `reserved` word until upstream took that word as `ext_flags`.)
+pub(crate) const TRUSTED_CONTENT_MARKER: u32 = 0xCA5C_ADE1;
+
 /// A node in the revision tree, 96 bytes (32 bit index, max 4G nodes)
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, Immutable)]
@@ -446,6 +453,19 @@ pub struct Node {
 }
 
 impl Node {
+    /// Cascade fork-local: whether the node carries a caller-trusted content
+    /// address ([`TRUSTED_CONTENT_MARKER`]).
+    #[inline]
+    pub fn has_trusted_content(&self) -> bool {
+        self._unused == TRUSTED_CONTENT_MARKER
+    }
+
+    /// Cascade fork-local: sets or clears the [`TRUSTED_CONTENT_MARKER`].
+    #[inline]
+    pub fn set_trusted_content(&mut self, trusted: bool) {
+        self._unused = if trusted { TRUSTED_CONTENT_MARKER } else { 0 };
+    }
+
     /// Check if node is staged for inclusion in a commit
     pub fn is_staged(&self) -> bool {
         (self.flags & NodeFlags::Staged) == NodeFlags::Staged.bits()
