@@ -7281,6 +7281,28 @@ async fn commit_link(
     Ok((signature, node_id))
 }
 
+impl state::ChildHashData {
+    /// Cascade fork-local: the child `node_id`, read as `node`, whose name ends at `name_end`
+    /// among the names read for its directory, with its file metadata hash.
+    async fn of(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node_id: NodeID,
+        node: &Node,
+        name_end: u32,
+    ) -> Result<Self, CommitError> {
+        let metadata =
+            crate::metadata::in_state::file_metadata_hash(repository.clone(), state, node_id)
+                .await
+                .forward_any::<CommitError>("Failed reading file metadata")?;
+        Ok(state::ChildHashData {
+            data: state::NodeHashData::from_node(node),
+            name: name_end - node.name_length..name_end,
+            metadata,
+        })
+    }
+}
+
 /// Rehash the directory `node_id`, when it is the root or staged, and every staged directory below
 /// it, clearing their staged flags.
 ///
@@ -7367,9 +7389,20 @@ pub async fn rehash_directory(
             break;
         }
 
-        let child = state::ChildHashData {
-            data: state::NodeHashData::from_node(&child_node),
-            name: name_end - child_node.name_length..name_end,
+        let child = match state::ChildHashData::of(
+            &repository,
+            &state,
+            child_node_id,
+            &child_node,
+            name_end,
+        )
+        .await
+        {
+            Ok(child) => child,
+            Err(err) => {
+                walk_failure = Some(err);
+                break;
+            }
         };
 
         if child_node.is_directory() && child_node.is_staged() {
@@ -7665,9 +7698,20 @@ pub async fn rehash_staged_directory(
             continue;
         }
 
-        let child = state::ChildHashData {
-            data: state::NodeHashData::from_node(&child_node),
-            name: name_end - child_node.name_length..name_end,
+        let child = match state::ChildHashData::of(
+            &repository,
+            &state,
+            child_node_id,
+            &child_node,
+            name_end,
+        )
+        .await
+        {
+            Ok(child) => child,
+            Err(err) => {
+                walk_failure = Some(err);
+                break;
+            }
         };
 
         if child_node.is_directory() && child_node.is_staged() {
