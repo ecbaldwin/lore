@@ -10551,11 +10551,17 @@ impl NodeHashData {
 pub(crate) struct ChildHashData {
     pub(crate) data: NodeHashData,
     pub(crate) name: std::ops::Range<u32>,
+    /// Cascade fork-local: the child's file metadata hash, zero where it carries none. Hashed
+    /// after its name when it carries any, so a change to a node's metadata (cascade keeps
+    /// extended attributes there) changes the hash of every directory above it, as a content
+    /// change does. A child without metadata hashes exactly as upstream.
+    pub(crate) metadata: Hash,
 }
 
 /// The address hash of a directory whose children are `children`, each name in `names`: every
 /// child in the order of their name hashes, which this sorts them into, each its [`NodeHashData`],
-/// then the length and the bytes of its name, hashed in BLAKE3's keyed mode.
+/// then the length and the bytes of its name, then (cascade fork-local) its file metadata hash
+/// where it carries one, hashed in BLAKE3's keyed mode.
 pub(crate) fn directory_hash(children: &mut [ChildHashData], names: &[u8]) -> Hash {
     children.sort_unstable_by_key(|child| child.data.name_hash);
     let mut hasher = blake3::Hasher::new_keyed(&DIRECTORY_HASH_KEY);
@@ -10564,6 +10570,9 @@ pub(crate) fn directory_hash(children: &mut [ChildHashData], names: &[u8]) -> Ha
         hasher.update(child.data.as_bytes());
         hasher.update(&(child.name.end - child.name.start).to_le_bytes());
         hasher.update(&names[child.name.start as usize..child.name.end as usize]);
+        if !child.metadata.is_zero() {
+            hasher.update(child.metadata.as_bytes());
+        }
     }
     Hash::from(*hasher.finalize().as_bytes())
 }
