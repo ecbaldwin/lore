@@ -309,6 +309,14 @@ pub struct StageOptions {
     pub node_flags: NodeFlags,
     /// Optional file ID
     pub file_id: Option<Context>,
+    /// Cascade fork-local: a content address and size the caller already
+    /// wrote to the immutable store and vouches for, letting `commit()`
+    /// skip re-reading and re-hashing the working-tree file (see
+    /// `node::TRUSTED_CONTENT_MARKER` and `commit.rs`'s trust branch in
+    /// `commit_file`). `None` (the default) is the normal path: content
+    /// context is resolved from filesystem metadata now and hashed at
+    /// commit time.
+    pub trusted_content: Option<(Address, u64)>,
     /// Do not stage any child nodes if set (no recursion)
     pub no_children: bool,
     /// Force a recursive filesystem scan for directory paths.
@@ -3362,6 +3370,12 @@ pub(crate) async fn stage_node_from_metadata(
             }
         };
 
+        if let Some((address, size)) = options.trusted_content {
+            node.address = address;
+            node.size = size;
+            node.set_trusted_content(true);
+        }
+
         if node.is_file() && node.address.context.is_zero() {
             if let Some(file_id) = options.file_id {
                 // Use the supplied file ID, for example a merge of a file add
@@ -3567,7 +3581,11 @@ pub(crate) async fn stage_node_from_metadata(
         if !info.is_dir() {
             debug_assert!(node.is_file(), "a file entry over a node of another kind");
             let node_path = relative_path.join(name.as_str());
-            let stage_file_node = info.mode_differs_from(node.mode)
+            // Cascade fork-local: a caller supplying `trusted_content` already
+            // knows content changed and vouches for the new address; skip the
+            // mtime/hash-based modified check.
+            let stage_file_node = options.trusted_content.is_some()
+                || info.mode_differs_from(node.mode)
                 || file_modified_against_node(
                     repository.clone(),
                     &node,
@@ -3617,6 +3635,13 @@ pub(crate) async fn stage_node_from_metadata(
                     |held| {
                         if info.is_dir() {
                             held.set_mode(0);
+                        } else if let Some((address, size)) = options.trusted_content {
+                            // Cascade fork-local: record the caller's address and
+                            // size, marked trusted. Unlike the walk's size alone
+                            // below, the mode is recorded too: commit's trust branch
+                            // skips reading the file and takes the node's mode as-is.
+                            held.set_content(address, size, info.mode(held.mode));
+                            held.set_trusted_content(true);
                         } else if resolves_merge {
                             let mode = if info.size() == 0 {
                                 info.mode(held.mode)
@@ -3624,8 +3649,10 @@ pub(crate) async fn stage_node_from_metadata(
                                 held.mode
                             };
                             held.set_content(Address::default(), info.size(), mode);
+                            held.set_trusted_content(false);
                         } else {
                             held.set_size(info.size());
+                            held.set_trusted_content(false);
                         }
                         true
                     },
@@ -4613,6 +4640,7 @@ async fn stage_from_parent_revision_in_operation(
                 case_change: StageCaseChange::Keep,
                 node_flags: final_flags,
                 file_id: Some(node_staged.address.context),
+                trusted_content: None,
                 no_children: false,
                 scan: true,
             };
@@ -5158,6 +5186,7 @@ async fn stage_link_groups(
                 case_change: StageCaseChange::Keep,
                 node_flags: final_flags,
                 file_id: Some(node_staged.address.context),
+                trusted_content: None,
                 no_children: false,
                 scan: true,
             };
