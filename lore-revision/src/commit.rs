@@ -3124,7 +3124,21 @@ fn commit_file(
             node.flags
         );
 
-        let (address, content_size, mode, modified_time) = if staged_content {
+        // Cascade fork-local: OR'd onto the staged-content test above, a caller
+        // that already wrote this content to the immutable store (see stage.rs's
+        // `StageOptions::trusted_content`) left the node marked
+        // (`Node::has_trusted_content`) and the real address/size already on
+        // it. Trust it in place of re-reading and re-hashing the working-tree
+        // file, as long as the content is still actually present locally -- if
+        // it isn't (e.g. written early and evicted before commit), fall through
+        // to the normal read/chunk/hash path below. Nothing was read from disk in
+        // that case, so there is no modified time to record. Only the address is
+        // trusted: the conflict marker check above still reads a file whose
+        // content isn't taken from the staged node.
+        let trust_staged_node = staged_content
+            || (node.has_trusted_content()
+                && immutable::is_stored_local(repository.clone(), node.address).await);
+        let (address, content_size, mode, modified_time) = if trust_staged_node {
             (node.address, node.size, node.mode, None)
         } else {
             if node.address.context.is_zero() {
@@ -3209,11 +3223,18 @@ fn commit_file(
                 }
                 held.overwrite_content(address, content_size, mode);
                 held.clear_legacy_mtime();
+                // Committed: the marker's job (telling this function to trust
+                // the address instead of re-hashing) is done. Clear it so it
+                // doesn't linger on a node no longer backed by an early write.
+                held.set_trusted_content(false);
                 true
             });
         } else if node.is_staged() {
             lore_trace!("Reset staged flag on node {} {}", node_id, relative_path);
-            state.node_clear_own(&block, node_id, OwnFlags::Change);
+            state.node_change_owned(&block, node_id, |held| {
+                held.set_trusted_content(false);
+                held.clear_change_flags()
+            });
         }
 
         if let Some(modified_time) = modified_time {
