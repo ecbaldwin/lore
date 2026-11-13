@@ -828,7 +828,7 @@ async fn a_name_table_collection_takes_a_v2_blocks_name_table() {
                 .await
                 .expect("the block writes");
 
-            let collected = collect_name_fragments(repository, vec![address])
+            let collected = collect_name_fragments(repository, vec![address], None)
                 .await
                 .expect("the collection reads the block");
             assert_eq!(collected, [Address::zero_context_hash(block.name_table)]);
@@ -856,11 +856,11 @@ async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
             let failure = lore_storage::StoreError::from(lore_base::error::Disconnected);
             store.fail_next(address.hash, 2, failure);
 
-            let failed = collect_name_fragments(repository.clone(), vec![address])
+            let failed = collect_name_fragments(repository.clone(), vec![address], None)
                 .await
                 .expect_err("the store fails the read");
             assert!(failed.is_disconnected(), "the store's error: {failed}");
-            collect_name_fragments(repository, vec![address])
+            collect_name_fragments(repository, vec![address], None)
                 .await
                 .expect("the block reads once the store answers");
         })
