@@ -59,6 +59,13 @@ impl NodeContent<'_> {
         self.node.mode = mode;
     }
 
+    /// Cascade fork-local: sets or clears the node's trusted-content marker
+    /// ([`crate::node::TRUSTED_CONTENT_MARKER`]).
+    #[inline]
+    pub fn set_trusted_content(&mut self, trusted: bool) {
+        self.node.set_trusted_content(trusted);
+    }
+
     /// Sets the node's size alone.
     #[inline]
     pub fn set_size(&mut self, size: u64) {

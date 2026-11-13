@@ -86,6 +86,7 @@ async fn a_restore_stages_a_node_staged_before_afresh() {
                     case_change: StageCaseChange::Keep,
                     node_flags: NodeFlags::StagedMerge | NodeFlags::StagedMergeTheirs,
                     file_id: None,
+                    trusted_content: None,
                     no_children: false,
                     scan: true,
                 },
