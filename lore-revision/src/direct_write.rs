@@ -357,14 +357,14 @@ pub async fn stage_delete_from_facts(
     state: Arc<State>,
     path: &str,
 ) -> Result<Option<NodeID>, StageError> {
-    let link = match state.find_node_link(repository.clone(), path).await {
-        Ok(link) if link.is_valid() => link,
-        Ok(_) => return Ok(None),
-        Err(e) if e.is_node_not_found() => return Ok(None),
-        Err(e) => return Err(e).forward::<StageError>("resolving delete target"),
+    let Some(target) = own_node_at(&repository, &state, path)
+        .await
+        .forward::<StageError>("resolving delete target")?
+    else {
+        return Ok(None);
     };
     let node = state
-        .node(repository.clone(), link.node)
+        .node(repository.clone(), target)
         .await
         .forward::<StageError>("reading delete target node")?;
     if node.is_staged_delete() {
@@ -376,13 +376,40 @@ pub async fn stage_delete_from_facts(
         repository,
         state,
         relative_path,
-        link.node,
+        target,
         NodeFlags::empty(),
         Arc::new(StageStats::default()),
         None,
     )
     .await?;
-    Ok(Some(link.node))
+    Ok(Some(target))
+}
+
+/// The node `path` names in `state`'s own tree, `None` where it names none
+/// (a root included).
+///
+/// These functions stage into `state` itself, so a path that crosses a link
+/// into another repository is refused rather than answered: the node found
+/// there is numbered in the linked repository, where the same id names an
+/// unrelated node of `state` (see `FoundNode`).
+async fn own_node_at(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    path: &str,
+) -> Result<Option<NodeID>, StateError> {
+    let found = match state.locate_node(repository.clone(), path).await {
+        Ok(found) => found,
+        Err(e) if e.is_node_not_found() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if found.crossed_link() {
+        return Err(StateError::from(InvalidArguments {
+            reason: format!(
+                "{path} is inside a linked repository, which direct staging does not write"
+            ),
+        }));
+    }
+    Ok(found.is_valid().then(|| found.own_node()).flatten())
 }
 
 /// Split `path`'s final component off from its parent path (`""` for a
@@ -410,15 +437,14 @@ pub async fn stage_move_from_facts(
     from_path: &str,
     to_path: &str,
 ) -> Result<NodeID, StageError> {
-    let from_link = state
-        .find_node_link(repository.clone(), from_path)
+    let Some(from_id) = own_node_at(&repository, &state, from_path)
         .await
-        .forward::<StageError>("resolving move source")?;
-    if !from_link.is_valid() {
+        .forward::<StageError>("resolving move source")?
+    else {
         return Err(NodeNotFound.into());
-    }
+    };
     let from_node = state
-        .node(repository.clone(), from_link.node)
+        .node(repository.clone(), from_id)
         .await
         .forward::<StageError>("reading move source node")?;
     if from_node.is_staged_delete() {
@@ -452,12 +478,13 @@ pub async fn stage_move_from_facts(
         .into());
     }
 
-    if let Ok(to_link) = state.find_node_link(repository.clone(), to_path).await
-        && to_link.is_valid()
-        && to_link.node != from_link.node
+    if let Some(to_id) = own_node_at(&repository, &state, to_path)
+        .await
+        .forward::<StageError>("resolving move destination")?
+        && to_id != from_id
     {
         let to_node = state
-            .node(repository.clone(), to_link.node)
+            .node(repository.clone(), to_id)
             .await
             .forward::<StageError>("reading move destination node")?;
         if !to_node.is_staged_delete() {
@@ -466,7 +493,7 @@ pub async fn stage_move_from_facts(
                 repository.clone(),
                 state.clone(),
                 to_relative_path,
-                to_link.node,
+                to_id,
                 NodeFlags::empty(),
                 Arc::new(StageStats::default()),
                 None,
@@ -490,7 +517,7 @@ pub async fn stage_move_from_facts(
     state
         .node_move_staged(
             repository.clone(),
-            from_link.node,
+            from_id,
             to_parent,
             (to_name, hash::hash_string(to_name)),
             &permit,
@@ -510,19 +537,19 @@ pub async fn stage_move_from_facts(
             mark_trusted(
                 &state,
                 &repository,
-                from_link.node,
+                from_id,
                 (to_parent, hash::hash_string(to_name)),
             )
             .await
             .forward::<StageError>("marking the moved file trusted")?;
         }
     } else {
-        mark_subtree_trusted(&state, &repository, from_link.node)
+        mark_subtree_trusted(&state, &repository, from_id)
             .await
             .forward::<StageError>("marking the moved folder's files trusted")?;
     }
 
-    Ok(from_link.node)
+    Ok(from_id)
 }
 
 /// Sets the trust marker on every live file beneath `node_id`.
