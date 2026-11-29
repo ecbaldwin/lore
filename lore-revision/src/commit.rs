@@ -605,6 +605,29 @@ pub fn commit_boxed(
     )
 }
 
+/// Cascade fork-local: [`commit_boxed`] for an instance with no working tree, whose every staged
+/// change comes from metadata-free staging (`crate::direct_write`), so its staged state is the
+/// whole truth. The commit takes that state as it stands (`MissingPaths::Refuse`) rather than
+/// settling the staged paths the working tree does not hold (`MissingPaths::Settle`), which
+/// would commit each staged directory as deleted, with everything below it, since none is ever on
+/// disk. Covers a commit of the instance's staged changes and of its layers, not one of a link or
+/// a layer alone.
+pub fn commit_without_working_tree_boxed(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    options: CommitOptions,
+) -> crate::BoxFuture<'_, Result<Hash, CommitError>> {
+    Box::pin(commit_with_missing(
+        repository,
+        token,
+        options,
+        LoreArray::from_vec(Vec::default()),
+        LoreArray::from_vec(Vec::default()),
+        LoreArray::from_vec(Vec::default()),
+        MissingPaths::Refuse,
+    ))
+}
+
 /// Wraps [`commit_with_metadata_in_operation`] in the one filesystem operation the whole call
 /// reads the working tree through, for the parent and for every link and layer mounted in it.
 ///
@@ -627,10 +650,33 @@ pub(crate) async fn commit_with_metadata(
     values: LoreArray<LoreString>,
     formats: LoreArray<LoreMetadataType>,
 ) -> Result<Hash, CommitError> {
+    commit_with_missing(
+        repository,
+        token,
+        options,
+        keys,
+        values,
+        formats,
+        MissingPaths::Settle,
+    )
+    .await
+}
+
+/// [`commit_with_metadata`], `missing` saying what the commit of the staged changes and of the
+/// layers makes of a staged path the working tree does not hold.
+async fn commit_with_missing(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    options: CommitOptions,
+    keys: LoreArray<LoreString>,
+    values: LoreArray<LoreString>,
+    formats: LoreArray<LoreMetadataType>,
+    missing: MissingPaths,
+) -> Result<Hash, CommitError> {
     complete_interrupted_commit(&repository).await?;
     with_operation(repository.file_system(), async |operation| {
         Box::pin(commit_with_metadata_in_operation(
-            &operation, repository, token, options, keys, values, formats,
+            &operation, repository, token, options, keys, values, formats, missing,
         ))
         .await
     })
@@ -646,6 +692,7 @@ async fn commit_with_metadata_in_operation(
     keys: LoreArray<LoreString>,
     values: LoreArray<LoreString>,
     formats: LoreArray<LoreMetadataType>,
+    missing: MissingPaths,
 ) -> Result<Hash, CommitError> {
     if operation.holds_state() {
         if options.link.is_some() {
@@ -718,7 +765,7 @@ async fn commit_with_metadata_in_operation(
     }
 
     commit_staged_with_layers(
-        operation, repository, token, options, keys, values, formats, &reporting,
+        operation, repository, token, options, keys, values, formats, &reporting, missing,
     )
     .await
 }
@@ -740,6 +787,7 @@ async fn commit_staged_with_layers(
     values: LoreArray<LoreString>,
     formats: LoreArray<LoreMetadataType>,
     reporting: &CommitReporting,
+    missing: MissingPaths,
 ) -> Result<Hash, CommitError> {
     let context = execution_context();
     let globals = context.globals();
@@ -880,7 +928,7 @@ async fn commit_staged_with_layers(
                 link_messages.clone(),
                 current_branch,
                 reporting.clone(),
-                MissingPaths::Settle,
+                missing,
                 left_out,
                 Some(&mut left),
                 &link_commits,
@@ -999,7 +1047,7 @@ async fn commit_staged_with_layers(
             Arc::new(HashMap::new()),
             current_branch,
             reporting.clone(),
-            MissingPaths::Settle,
+            missing,
             Vec::new(),
             None,
             &link_commits,
